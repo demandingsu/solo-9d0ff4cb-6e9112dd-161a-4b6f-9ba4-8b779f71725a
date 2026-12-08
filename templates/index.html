@@ -1,0 +1,100 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>打孔纸带编曲工坊</title>
+  <link rel="stylesheet" href="/static/styles.css">
+</head>
+<body>
+  <header class="topbar">
+    <div class="topbar-text">
+      <h1>🎵 打孔纸带编曲工坊</h1>
+      <p class="subtitle">用相对列号与音轨定义乐句 → 整句平移排曲 → 旧孔逐一对齐 → 求首孔到末孔占列最少的排法 → 点格补记实打孔存入 SQLite → 用全部实打孔重排</p>
+    </div>
+    <div class="topbar-meta">
+      <span id="dbStatus" class="db-badge">SQLite：连接中…</span>
+      <span class="db-badge db-badge-muted">Docker Compose :8000</span>
+    </div>
+  </header>
+
+  <main class="layout">
+    <section class="card">
+      <h2><span class="step-no">1</span>纸带与约束</h2>
+      <div class="form-grid">
+        <label class="field">纸带列数（最多 500）
+          <input type="number" id="columns" min="1" max="500" step="1" value="24" inputmode="numeric">
+        </label>
+        <label class="field">音轨数（最多 20）
+          <input type="number" id="tracks" min="1" max="20" step="1" value="6" inputmode="numeric">
+        </label>
+        <label class="field">相邻乐句最大空列（所填上限，0–500）
+          <input type="number" id="maxGap" min="0" max="500" step="1" value="3" inputmode="numeric">
+          <small>相邻两句之间的空列数不得超过该上限；0 表示两句首尾相接。</small>
+        </label>
+      </div>
+      <label class="field">已有孔坐标（每行一个，格式 <code>列,音轨</code>，列与音轨均从 1 开始；可留空）
+        <textarea id="existingText" rows="4" spellcheck="false"
+          placeholder="例如：&#10;6,2&#10;10,3&#10;也支持 列 音轨 或 列，音轨">6,2
+10,3</textarea>
+        <small id="existingParseHint" class="hint"></small>
+      </label>
+    </section>
+
+    <section class="card">
+      <div class="section-head">
+        <h2><span class="step-no">2</span>乐句（按演奏顺序，最多 12 句）</h2>
+        <button type="button" id="addPhraseBtn" class="btn btn-ghost">＋ 添加乐句</button>
+      </div>
+      <p class="hint">每个乐句用<strong>相对列号,音轨</strong>逐行填写孔（相对列从句内第 1 列起，最左孔填 1 即可，系统按最左孔自动归一化）。排曲时只做整句左右平移，句内形状与音轨保持不变；乐句列区间不得重叠。</p>
+      <div id="phraseList" class="phrase-list"></div>
+      <p id="phraseCountHint" class="hint"></p>
+    </section>
+
+    <section class="card actions-card">
+      <div class="actions">
+        <button type="button" id="arrangeBtn" class="btn btn-primary">① 排曲：最少占列</button>
+        <button type="button" id="rearrangeBtn" class="btn btn-secondary">② 用 SQLite 全部实打孔重排</button>
+        <button type="button" id="deleteModeBtn" class="btn btn-ghost" aria-pressed="false">删除实打孔：关</button>
+        <button type="button" id="resetBtn" class="btn btn-danger-ghost">清空全部实打孔</button>
+        <label class="auto-check"><input type="checkbox" id="autoRearrange"> 点格补记后自动重排</label>
+      </div>
+      <div id="formError" class="form-error" hidden></div>
+      <div id="toast" class="toast" role="status" aria-live="polite" hidden></div>
+    </section>
+
+    <section class="card map-card">
+      <div class="section-head">
+        <h2><span class="step-no">3</span>孔位图（列横向 1→N，音轨纵向 1→M）</h2>
+        <div class="legend">
+          <span class="legend-item"><i class="sw sw-actual"></i>实打孔</span>
+          <span class="legend-item"><i class="sw sw-pending"></i>待打格（点我补记）</span>
+          <span class="legend-item"><i class="sw sw-planned-actual"></i>计划孔·已实打</span>
+          <span class="legend-item"><i class="sw sw-empty"></i>空格</span>
+        </div>
+      </div>
+      <div class="map-toolbar">
+        <span id="mapStats" class="map-stats">尚未排曲：SQLite 中的实打孔会直接显示在图上。</span>
+        <span id="hoverCoord" class="hover-coord"></span>
+      </div>
+      <div id="mapScroll" class="map-scroll" tabindex="0" aria-label="纸带孔位图，可滚动">
+        <div id="mapInner" class="map-inner"></div>
+      </div>
+      <p class="hint map-hint">操作：左键点击任意格＝把该坐标补记为实打孔（写入 SQLite）；开启“删除实打孔”模式或在实打孔上点右键可删除。不同乐句的待打格用不同颜色虚线标出。</p>
+    </section>
+
+    <section class="card result-card">
+      <h2><span class="step-no">4</span>排曲结果与核对</h2>
+      <div id="resultPanel" class="result-panel">
+        <p class="hint">填写表单后点击“排曲”。有解时给出最少占列数、每句的平移起始列、全部待打格与相邻空列；无解时显示原因，保留实打孔并清除待打标记。</p>
+      </div>
+    </section>
+
+    <footer class="footer">
+      <p>启动方式：<code>docker compose up --build</code>，然后打开 <code>http://localhost:8000</code>。SQLite 文件位于容器内 <code>/app/data/tape.db</code>，由 Compose 命名卷 <code>tape-data</code> 持久化。</p>
+    </footer>
+  </main>
+
+  <script src="/static/app.js" defer></script>
+</body>
+</html>

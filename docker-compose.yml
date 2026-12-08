@@ -1,0 +1,18 @@
+services:
+  tape-arranger:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: paper-tape-arranger:latest
+    container_name: paper-tape-arranger
+    ports:
+      - "8000:8000"
+    environment:
+      - TAPE_DB_PATH=/app/data/tape.db
+    volumes:
+      - tape-data:/app/data
+    restart: unless-stopped
+
+volumes:
+  tape-data:
+    name: paper-tape-data

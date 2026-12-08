@@ -1,0 +1,2 @@
+# 此目录用于本地运行时存放 SQLite 数据库（tape.db）。
+# Docker Compose 下由命名卷 paper-tape-data 挂载到 /app/data。
