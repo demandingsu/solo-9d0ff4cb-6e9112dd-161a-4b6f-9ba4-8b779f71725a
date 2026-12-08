@@ -418,6 +418,166 @@ table.gap-table { width: 100%; border-collapse: collapse; font-size: 13px; min-w
 
 .footer { color: var(--ink-soft); font-size: 12.5px; text-align: center; padding: 6px 0 20px; }
 
+/* ---------- 合批保存状态条 / 漂移提示 ---------- */
+.btn-mini { padding: 5px 12px; font-size: 12.5px; border-radius: 7px; }
+
+.save-bar {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  flex-wrap: wrap;
+  margin: 2px 0 8px;
+  padding: 7px 12px;
+  border-radius: 9px;
+  border: 1px solid var(--line);
+  background: #f8fafc;
+  font-size: 12.5px;
+  color: var(--ink-soft);
+}
+.save-bar[data-state="saving"] { border-color: #bfdbfe; background: #eff6ff; color: #1e40af; }
+.save-bar[data-state="saved"] { border-color: #bbf7d0; background: #f0fdf4; color: #166534; }
+.save-bar[data-state="error"] { border-color: #f3c2c2; background: var(--danger-bg); color: #991b1b; font-weight: 600; }
+.save-dot {
+  flex: none;
+  width: 9px;
+  height: 9px;
+  border-radius: 50%;
+  background: #9aa3b2;
+}
+.save-bar[data-state="saving"] .save-dot { background: #2563eb; animation: save-blink 0.9s ease-in-out infinite; }
+.save-bar[data-state="saved"] .save-dot { background: var(--ok); }
+.save-bar[data-state="error"] .save-dot { background: var(--danger); }
+.save-status-text { flex: 1 1 260px; min-width: 200px; }
+@keyframes save-blink { 0%, 100% { opacity: 1; transform: scale(1); } 50% { opacity: 0.35; transform: scale(0.8); } }
+
+.drift-banner {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 14px;
+  flex-wrap: wrap;
+  margin: 0 0 8px;
+  padding: 11px 14px;
+  border-radius: 10px;
+  border: 1px solid #fcd34d;
+  background: #fffbeb;
+  color: #92400e;
+  font-size: 13px;
+}
+.drift-banner .drift-text { flex: 1 1 320px; }
+.drift-banner strong { display: block; margin-bottom: 2px; color: #78350f; font-size: 13.5px; }
+.drift-banner[hidden] { display: none; }
+
+.stale-banner {
+  border: 1px solid #fcd34d;
+  background: #fffbeb;
+  color: #92400e;
+  border-radius: 10px;
+  padding: 12px 15px;
+  font-size: 13px;
+}
+.stale-banner strong { display: block; margin-bottom: 3px; color: #78350f; font-size: 14px; }
+.stale-banner p { margin: 4px 0 0; }
+.save-count { color: #b45309; }
+
+/* 图例新增色块 */
+.sw-dirty-add {
+  background: repeating-linear-gradient(45deg, rgba(217, 119, 6, 0.55) 0 3px, rgba(217, 119, 6, 0.18) 3px 6px);
+  border: 2px solid var(--amber);
+}
+.sw-dirty-del {
+  background: rgba(185, 28, 28, 0.14);
+  border: 2px dashed var(--danger);
+  position: relative;
+}
+.sw-dirty-del::after {
+  content: "";
+  position: absolute;
+  left: 1px; right: 1px; top: 50%;
+  height: 2px;
+  background: var(--danger);
+  transform: rotate(-24deg);
+  border-radius: 2px;
+}
+.sw-dirty-fail { background: var(--danger-bg); border: 2px solid var(--danger); }
+
+/* ---------- 孔位图：未入账格子的单独标明 ---------- */
+.cell.is-dirty-add {
+  background: repeating-linear-gradient(
+    45deg,
+    rgba(217, 119, 6, 0.30) 0 4px,
+    rgba(217, 119, 6, 0.12) 4px 8px
+  );
+  box-shadow: inset 0 0 0 2px var(--amber);
+  cursor: pointer;
+  z-index: 1;
+}
+.cell.is-dirty-add::before {
+  content: "";
+  position: absolute;
+  top: 1px;
+  right: 1px;
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: #b45309;
+  box-shadow: 0 0 0 1.5px #fff;
+}
+.cell.is-dirty-add.is-save-saving { animation: dirty-saving 0.8s ease-in-out infinite; }
+.cell.is-dirty-add.is-save-saving::before { background: #2563eb; }
+@keyframes dirty-saving { 0%, 100% { filter: brightness(1); } 50% { filter: brightness(1.25); } }
+
+.cell.is-dirty-del {
+  background: rgba(185, 28, 28, 0.12);
+  box-shadow: inset 0 0 0 2px dashed var(--danger);
+  cursor: pointer;
+  z-index: 1;
+}
+.cell.is-dirty-del::after {
+  content: "";
+  position: absolute;
+  left: 2px;
+  right: 2px;
+  top: 50%;
+  height: 2.5px;
+  border-radius: 2px;
+  background: var(--danger);
+  transform: rotate(-24deg);
+}
+.cell.is-dirty-del.is-save-saving { animation: dirty-saving 0.8s ease-in-out infinite; }
+
+.cell.is-dirty-fail {
+  box-shadow: inset 0 0 0 2.5px var(--danger), 0 0 0 2px rgba(185, 28, 28, 0.18);
+  animation: fail-shake 0.4s ease-in-out 1;
+}
+.cell.is-dirty-fail::before {
+  content: "!";
+  position: absolute;
+  top: -3px;
+  right: -3px;
+  width: 11px;
+  height: 11px;
+  border-radius: 50%;
+  background: var(--danger);
+  color: #fff;
+  font-size: 9px;
+  font-weight: 800;
+  line-height: 11px;
+  text-align: center;
+  box-shadow: 0 0 0 1.5px #fff;
+  z-index: 2;
+}
+@keyframes fail-shake {
+  0%, 100% { transform: translateX(0); }
+  25% { transform: translateX(-2px); }
+  75% { transform: translateX(2px); }
+}
+.map-inner.delete-mode .cell.is-dirty-add,
+.map-inner.delete-mode .cell.is-dirty-del { cursor: pointer; }
+
+/* 漂移后旧待打层收起时，计划格仍保留乐句色但不再脉冲 */
+.cell.is-plan-collapsed { box-shadow: inset 0 0 0 1px var(--line-strong); }
+
 @media (max-width: 720px) {
   .topbar { padding: 16px; }
   .layout { padding: 0 12px; }

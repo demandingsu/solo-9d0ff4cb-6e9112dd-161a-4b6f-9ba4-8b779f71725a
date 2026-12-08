@@ -1,4 +1,20 @@
-/* 打孔纸带编曲工坊前端逻辑（原生 JS，无构建依赖）。 */
+/* 打孔纸带编曲工坊前端逻辑（原生 JS，无构建依赖）。
+ *
+ * 手动模式（“补记后自动重排”勾选框关闭，即默认）下的合批协议：
+ * 1. 点格/删孔只改本地意图表 state.pending（同格以最后一次意图为准），
+ *    图上立即给出“待入账”单独标记（斜纹补记 / 红杠删孔）。
+ * 2. 停止操作 BATCH_DEBOUNCE_MS 毫秒后，把整批 ops 用一个 POST
+ *    /api/batch-punches 写入；服务端单事务落库，同格只存最后状态。
+ * 3. 批次串行排队（SaveBatcher.chain）：保存在途时仍可继续改孔，
+ *    新改动进入下一批；一批失败则整批回滚，快照移入 state.failed
+ *    （红标 + 状态条“重试整批保存”），不自动重试。
+ * 4. 点“① 排曲 / ② 重排”时，arrange() 先 flushAll() 把点击前的
+ *    改动全部入账；若有失败批则本轮不求解。随后 POST /api/arrange，
+ *    服务端以保存后的整带实打孔求解，响应里的 actual_holes 是求解快照。
+ * 5. 结果到达后再排空求解期间后点的批次，并 GET /api/state 取最新
+ *    权威孔位与求解快照对账：不一致 → 保留最新孔位、收起待打层、
+ *    显示漂移提示并可一键重排（自动模式下直接再来一轮）。
+ */
 "use strict";
 
 const PHRASE_COLORS = [
@@ -7,13 +23,24 @@ const PHRASE_COLORS = [
 ];
 const MAX_PHRASES = 12;
 const CELL_PX = 20;
+const BATCH_DEBOUNCE_MS = 600;
+const DEFAULT_SAVE_HINT =
+  "关闭“点格补记后自动重排”时，连续点格的补记/删孔会在本地按格合并：同一格只保留最后状态，停手约 0.6 秒后整批写入 SQLite；尚未入账的格子用斜纹/红标单独标明。";
 
 const state = {
   phrases: [], // { id, name, text }
   phraseSeq: 0,
-  lastResult: null, // /api/arrange 最近一次响应
-  actual: new Set(), // "col,track"（1 基）
+  lastResult: null, // /api/arrange 最近一次已采纳的响应
+  actual: new Set(), // "col,track"（1 基）：已确认入账的 SQLite 真值
+  pending: new Map(), // "c,t" -> { c, t, want } 已改动、等待合批保存的最终意图
+  failed: new Map(), // "c,t" -> { c, t, want, error } 上一批整批失败、回滚留待重试
+  inFlight: new Map(), // "c,t" -> { c, t, want } 正在 HTTP 写入的批次快照
   deleteMode: false,
+  saveState: "idle", // idle | saving | saved | error
+  lastBatchCount: 0,
+  lastBatchAt: 0,
+  arrangeInFlight: false,
+  autoQueued: false,
 };
 
 const $ = (id) => document.getElementById(id);
@@ -26,6 +53,12 @@ function escapeHtml(value) {
     .replace(/>/g, "&gt;")
     .replace(/"/g, "&quot;")
     .replace(/'/g, "&#39;");
+}
+
+function setsEqual(a, b) {
+  if (a.size !== b.size) return false;
+  for (const k of a) if (!b.has(k)) return false;
+  return true;
 }
 
 /* ---------------- 坐标文本解析 ---------------- */
@@ -182,6 +215,258 @@ function validateForm() {
   return { payload, errors };
 }
 
+/* ---------------- 合批保存队列 ---------------- */
+
+class SaveBatcher {
+  constructor() {
+    this.timer = null;
+    this.chain = Promise.resolve(); // 批次串行：保证同格跨批的先后顺序
+    this.generation = 0; // reset（清空全部）时使在途响应失效
+  }
+
+  schedule(delay = BATCH_DEBOUNCE_MS) {
+    this.cancelTimer();
+    this.timer = setTimeout(() => {
+      this.timer = null;
+      this.requestDrain();
+    }, delay);
+  }
+
+  cancelTimer() {
+    if (this.timer !== null) {
+      clearTimeout(this.timer);
+      this.timer = null;
+    }
+  }
+
+  requestDrain() {
+    this.chain = this.chain
+      .then(() => this.drainOnce())
+      .catch((err) => {
+        console.error("合批保存链异常：", err);
+      });
+    return this.chain;
+  }
+
+  reset() {
+    this.generation += 1;
+    this.cancelTimer();
+    state.pending.clear();
+    state.failed.clear();
+    state.inFlight.clear();
+    state.saveState = "idle";
+    state.lastBatchCount = 0;
+  }
+
+  async drainOnce() {
+    if (state.pending.size === 0) return { ok: true, flushed: 0 };
+    const gen = this.generation;
+    const snapshot = [];
+    for (const [k, op] of state.pending) {
+      snapshot.push({ key: k, col: op.c, track: op.t, want: op.want });
+    }
+    // 快照后立刻从 pending 摘除：请求期间的新改动进入下一批，不会混入本批
+    for (const op of snapshot) state.pending.delete(op.key);
+    state.inFlight = new Map(snapshot.map((op) => [op.key, { c: op.col, t: op.t, want: op.want }]));
+    state.saveState = "saving";
+    renderMap();
+
+    const bodyOps = snapshot.map((op) => ({
+      col: op.col,
+      track: op.track,
+      action: op.want ? "add" : "remove",
+    }));
+    try {
+      const resp = await fetch("/api/batch-punches", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ ops: bodyOps }),
+      });
+      const data = await resp.json().catch(() => null);
+      if (gen !== this.generation) return { ok: false, reset: true };
+      if (!resp.ok || !data || !data.ok) {
+        throw new Error(data?.error || `批次保存失败（HTTP ${resp.status}）`);
+      }
+      // 成功：以服务端返回的全量实打孔为新真值
+      state.actual = new Set((data.punches || []).map(([c, t]) => cellKey(c, t)));
+      for (const op of snapshot) state.failed.delete(op.key);
+      state.inFlight.clear();
+      state.saveState = "saved";
+      state.lastBatchCount = snapshot.length;
+      state.lastBatchAt = Date.now();
+      recomputeResultPending();
+      renderMap();
+      if (state.pending.size > 0) this.schedule(); // 在途期间又有连点 → 再开一个合批窗口
+      maybeAutoRearrange();
+      return { ok: true, count: snapshot.length };
+    } catch (err) {
+      if (gen !== this.generation) return { ok: false, reset: true };
+      // 整批回滚（服务端单事务）：快照放回 failed 留待重试；
+      // 若同格已有更新的 pending 意图，保留新意图，不用旧快照覆盖。
+      state.inFlight.clear();
+      for (const op of snapshot) {
+        if (!state.pending.has(op.key)) {
+          state.failed.set(op.key, {
+            c: op.col,
+            t: op.track,
+            want: op.want,
+            error: err.message,
+          });
+        }
+      }
+      state.saveState = "error";
+      renderMap();
+      showToast(
+        `合批保存失败：本批 ${snapshot.length} 格已整批回滚、一格未入账，红标改动保留待重试。`,
+        "err"
+      );
+      return { ok: false, error: err.message };
+    }
+  }
+
+  /** 取消防抖并串行排空所有已排队批次；失败立即返回（批次留在 failed）。 */
+  async flushAll() {
+    this.cancelTimer();
+    for (let guard = 0; guard < 500; guard += 1) {
+      await this.chain;
+      if (state.pending.size === 0 && state.inFlight.size === 0) {
+        return {
+          ok: state.failed.size === 0,
+          error: state.failed.size > 0 ? "存在整批保存失败、待重试的格子" : null,
+        };
+      }
+      const result = await this.requestDrain();
+      if (result && result.ok === false && !result.reset) {
+        return { ok: false, error: result.error || "批次保存失败" };
+      }
+    }
+    return { ok: false, error: "保存队列排空超时" };
+  }
+
+  /** 用户点“重试整批保存”：把失败批重新并入 pending 并立即排空。 */
+  retryFailed() {
+    if (state.failed.size === 0) return;
+    for (const [k, op] of Array.from(state.failed.entries())) {
+      state.pending.set(k, { c: op.c, t: op.t, want: op.want });
+    }
+    state.failed.clear();
+    state.saveState = "idle";
+    renderMap();
+    this.flushAll();
+  }
+}
+
+const batcher = new SaveBatcher();
+
+function setCellIntent(c, t, want) {
+  const k = cellKey(c, t);
+  if (state.failed.has(k)) state.failed.delete(k); // 新意图覆盖失败快照
+  const cur = state.pending.get(k);
+  if (cur && cur.want === want) return;
+  state.pending.set(k, { c, t, want });
+  state.saveState = "idle";
+  renderMap();
+  batcher.schedule();
+}
+
+/** 某格当前的渲染/判定视图：pending > failed > 在途快照 > SQLite 真值。 */
+function cellView(k) {
+  const p = state.pending.get(k);
+  if (p) return { kind: p.want ? "dirty-add" : "dirty-del", save: "queued" };
+  const f = state.failed.get(k);
+  if (f) return { kind: f.want ? "dirty-add" : "dirty-del", save: "failed" };
+  const g = state.inFlight.get(k);
+  if (g) return { kind: g.want ? "dirty-add" : "dirty-del", save: "saving" };
+  if (state.actual.has(k)) return { kind: "actual", save: null };
+  return { kind: "empty", save: null };
+}
+
+function effectivePunched(k) {
+  const view = cellView(k);
+  return view.kind === "actual" || view.kind === "dirty-add";
+}
+
+function cellTitle(c, t, view, isPending) {
+  const base = `列 ${c} · 音轨 ${t}`;
+  if (view.kind === "actual") return `${base} — 实打孔（已入账 SQLite）`;
+  if (view.kind === "dirty-add") {
+    if (view.save === "failed") return `${base} — 待入账补记：整批保存失败已回滚，请点“重试整批保存”`;
+    if (view.save === "saving") return `${base} — 待入账补记：正在整批写入 SQLite…`;
+    return `${base} — 待入账补记：同批合并中，停手后自动保存`;
+  }
+  if (view.kind === "dirty-del") {
+    if (view.save === "failed") return `${base} — 待入账删孔：整批保存失败已回滚，请点“重试整批保存”`;
+    if (view.save === "saving") return `${base} — 待入账删孔：正在整批写入 SQLite…`;
+    return `${base} — 待入账删孔：同批合并中，停手后自动保存`;
+  }
+  return `${base} — ${isPending ? "待打格（点击补记）" : "空格"}`;
+}
+
+function handleCellClick(c, t) {
+  const k = cellKey(c, t);
+  const view = cellView(k);
+
+  if (state.deleteMode) {
+    if (view.kind === "actual" || view.kind === "dirty-add") {
+      setCellIntent(c, t, false);
+    } else {
+      showToast(`列 ${c} · 音轨 ${t} 当前不是实打孔（含未入账改动），无需删除。`, "");
+    }
+    return;
+  }
+
+  // 普通补记模式
+  if (view.save === "queued" && view.kind === "dirty-add") {
+    // 同一批窗口内对“待存补记”再点一次 → 撤销这笔尚未发送的补记
+    state.pending.delete(k);
+    renderMap();
+    showToast(`已撤销该格的待入账补记：列 ${c} · 音轨 ${t}。`, "");
+    return;
+  }
+  if (view.save === "saving") {
+    showToast(`列 ${c} · 音轨 ${t} 的改动正在整批保存，可继续点击其他格子。`, "");
+    return;
+  }
+  if (view.kind === "actual") {
+    showToast(`列 ${c} · 音轨 ${t} 已是实打孔（如需删除请开启删除模式或右键）。`, "");
+    return;
+  }
+  // 空格 / 待入账删除 / 失败格 → 最终意图置为补记（同格后动作覆盖）
+  setCellIntent(c, t, true);
+}
+
+function toggleDeleteMode() {
+  state.deleteMode = !state.deleteMode;
+  const btn = $("deleteModeBtn");
+  btn.classList.toggle("active", state.deleteMode);
+  btn.setAttribute("aria-pressed", String(state.deleteMode));
+  btn.textContent = `删除实打孔：${state.deleteMode ? "开" : "关"}`;
+  renderMap();
+}
+
+/* 依据最新已确认实打孔，就地修正最近一次排曲结果的待打集合（仅展示用）。 */
+function recomputeResultPending() {
+  const r = state.lastResult;
+  if (!r || !r.solvable || r.stale) return;
+  const planned = (r.planned_holes || []).map(([c, t]) => cellKey(c, t));
+  r.pending_holes = planned.filter((k) => !state.actual.has(k)).map((k) => {
+    const [c, t] = k.split(",").map(Number);
+    return [c, t];
+  });
+  r.pending_count = r.pending_holes.length;
+  r.actual_count = state.actual.size;
+}
+
+function maybeAutoRearrange() {
+  const cb = $("autoRearrange");
+  if (!cb || !cb.checked) return;
+  if (state.arrangeInFlight) {
+    state.autoQueued = true; // 本轮结束后补一轮
+    return;
+  }
+  arrange();
+}
+
 /* ---------------- 孔位图渲染 ---------------- */
 
 function currentDims() {
@@ -193,6 +478,41 @@ function currentDims() {
   };
 }
 
+function renderSaveBar() {
+  const bar = $("saveBar");
+  const text = $("saveStatusText");
+  const btn = $("retrySaveBtn");
+  if (!bar || !text || !btn) return;
+
+  const qAdd = [...state.pending.values()].filter((o) => o.want).length;
+  const qDel = state.pending.size - qAdd;
+  const fN = state.failed.size;
+  const inflight = state.inFlight.size;
+
+  let name = "idle";
+  let msg = DEFAULT_SAVE_HINT;
+  btn.hidden = true;
+
+  if (state.saveState === "saving" || inflight > 0) {
+    name = "saving";
+    msg = `正在把合批改动写入 SQLite（在途 ${inflight} 格；同一格只写最后状态，整批一个事务）……`;
+  } else if (fN > 0) {
+    name = "error";
+    msg = `⚠ ${fN} 格所在的整批写入失败，事务已回滚、这批一格都未入账；图上红标保留最后改动。请点“重试整批保存”，成功后再点重排。`;
+    btn.hidden = false;
+  } else if (state.pending.size > 0) {
+    name = "idle";
+    msg = `已在本地合并 ${state.pending.size} 格改动（补记 ${qAdd} / 删孔 ${qDel}），停手 ${
+      BATCH_DEBOUNCE_MS / 1000
+    } 秒后自动整批写入；现在点“② 重排”会先立即保存点击前的改动。`;
+  } else if (state.saveState === "saved" && state.lastBatchCount > 0) {
+    name = "saved";
+    msg = `✓ 最近一批 ${state.lastBatchCount} 格已合批写入 SQLite（1 个事务、同格仅最终状态）；当前库中共 ${state.actual.size} 个实打孔。`;
+  }
+  bar.dataset.state = name;
+  text.textContent = msg;
+}
+
 function renderMap() {
   const inner = $("mapInner");
   const { C, T } = currentDims();
@@ -200,6 +520,7 @@ function renderMap() {
   if (!C || !T) {
     inner.innerHTML = "";
     $("mapStats").textContent = "请先填写有效的纸带列数与音轨数";
+    renderSaveBar();
     return;
   }
 
@@ -230,38 +551,71 @@ function renderMap() {
     parts.push(`<div class="track-label" title="音轨 ${t}">${t}</div>`);
     for (let c = 1; c <= C; c += 1) {
       const k = cellKey(c, t);
-      const isActual = state.actual.has(k);
       const pi = phraseOf.get(k);
+      const view = cellView(k);
       let cls = "cell ";
-      let style = "";
-      if (pi !== undefined) style = ` style="--ph:${PHRASE_COLORS[pi % PHRASE_COLORS.length]}"`;
-      if (isActual) {
+      const style = pi !== undefined ? ` style="--ph:${PHRASE_COLORS[pi % PHRASE_COLORS.length]}"` : "";
+      const attrs = [`data-c="${c}"`, `data-t="${t}"`];
+      if (view.save) attrs.push(`data-save="${view.save}"`);
+
+      if (view.kind === "actual") {
         cls += "is-actual";
         if (pi !== undefined) cls += " is-planned-actual";
+      } else if (view.kind === "dirty-add") {
+        cls += "is-dirty-add";
+        if (view.save === "failed") cls += " is-dirty-fail";
+        else if (view.save === "saving") cls += " is-save-saving";
+      } else if (view.kind === "dirty-del") {
+        cls += "is-dirty-del";
+        if (view.save === "failed") cls += " is-dirty-fail";
+        else if (view.save === "saving") cls += " is-save-saving";
       } else if (pending.has(k)) {
         cls += "is-pending";
       } else {
         cls += "is-empty";
+        if (result && result.stale && pi !== undefined) cls += " is-plan-collapsed";
       }
+      const title = cellTitle(c, t, view, pending.has(k));
       parts.push(
-        `<div class="${cls}" data-c="${c}" data-t="${t}"${style} title="列 ${c} · 音轨 ${t}"></div>`
+        `<div class="${cls}" ${attrs.join(" ")}${style} title="${escapeHtml(title)}"></div>`
       );
     }
   }
   inner.innerHTML = parts.join("");
 
+  // 统计行
+  let pendingVisible = 0;
+  pending.forEach((k) => {
+    if (!effectivePunched(k)) pendingVisible += 1;
+  });
+  const qAdd = [...state.pending.values()].filter((o) => o.want).length;
+  const qDel = state.pending.size - qAdd;
+  const fN = state.failed.size;
+  const bits = [];
+  if (qAdd) bits.push(`待入账补记 ${qAdd}`);
+  if (qDel) bits.push(`待入账删孔 ${qDel}`);
+  if (state.inFlight.size) bits.push(`保存中 ${state.inFlight.size}`);
+  if (fN) bits.push(`保存失败 ${fN}`);
+  const batchText = bits.length ? `｜<b class="save-count">${bits.join(" · ")}</b>` : "";
   const actualCount = state.actual.size;
+
   let stats;
-  if (result && result.solvable) {
+  if (result && result.stale) {
+    stats =
+      `孔位在求解后发生变化：旧排法的待打标记已收起、最新孔位保留` +
+      `｜SQLite 实打 ${actualCount} 个${batchText}｜请按最新孔位重新排曲`;
+  } else if (result && result.solvable) {
     stats =
       `排法：最少占列 <b>${result.span_columns}</b> 列（第 ${result.first_col}–${result.last_col} 列）` +
-      `｜计划孔 ${(result.planned_holes || []).length} 个｜待打 ${pending.size} 格｜SQLite 实打 ${actualCount} 个`;
+      `｜计划孔 ${(result.planned_holes || []).length} 个｜待打 ${pendingVisible} 格` +
+      `｜SQLite 实打 ${actualCount} 个${batchText}`;
   } else if (result && result.solvable === false) {
-    stats = `本次排曲无解：待打标记已清除；SQLite 保留实打孔 ${actualCount} 个。`;
+    stats = `本次排曲无解：待打标记已清除；SQLite 保留实打孔 ${actualCount} 个${batchText}。`;
   } else {
-    stats = `尚未排曲｜SQLite 实打孔 ${actualCount} 个（点击“排曲”后在此标出待打格）`;
+    stats = `尚未排曲｜SQLite 实打孔 ${actualCount} 个（点击“排曲”后在此标出待打格）${batchText}`;
   }
   $("mapStats").innerHTML = stats;
+  renderSaveBar();
 }
 
 /* ---------------- 结果面板 ---------------- */
@@ -277,6 +631,14 @@ function renderResult(data) {
       </div>`;
     return;
   }
+
+  const staleNotice = data.stale
+    ? `
+      <div class="stale-banner" role="alert">
+        <strong>⚠ 该排法基于变化前的实打孔（求解快照），孔位图上的待打标记已收起</strong>
+        <p>求解期间孔位又有改动并已/将入账；图上保留的是最新孔位。请点击孔位图中的“按最新孔位重新排曲”或“② 用 SQLite 全部实打孔重排”。</p>
+      </div>`
+    : "";
 
   const chips = [
     `<span class="chip">最少占列 <b>${data.span_columns}</b> 列</span>`,
@@ -317,6 +679,7 @@ function renderResult(data) {
     .join("");
 
   panel.innerHTML = `
+    ${staleNotice}
     <div class="summary-chips">${chips}</div>
     <div class="placement-grid">${cards}</div>
     ${
@@ -326,12 +689,16 @@ function renderResult(data) {
              <tbody>${gapRows}</tbody></table></div>`
         : ""
     }
-    <p class="hint">孔位图中彩色虚线格即本次待打格；点击待打格补记实打孔后，可用“② 用 SQLite 全部实打孔重排”验证换位与对齐。</p>`;
+    <p class="hint">${
+      data.stale
+        ? "上方摆放与核对表仍为旧快照，仅供对照；重新排曲后会整体刷新。"
+        : "孔位图中彩色虚线格即本次待打格；手动模式下点击格改动会先合批保存，再用“② 用 SQLite 全部实打孔重排”验证换位与对齐。"
+    }</p>`;
 }
 
-/* ---------------- 接口调用 ---------------- */
+/* ---------------- 通用提示 ---------------- */
 
-function setBusy(busy) {
+function setArrangeBusy(busy) {
   ["arrangeBtn", "rearrangeBtn"].forEach((id) => {
     $(id).disabled = busy;
   });
@@ -357,7 +724,53 @@ function showToast(message, kind = "") {
   clearTimeout(toastTimer);
   toastTimer = setTimeout(() => {
     box.hidden = true;
-  }, 4200);
+  }, 4600);
+}
+
+function hideDriftBanner() {
+  const banner = $("driftBanner");
+  if (banner) banner.hidden = true;
+}
+
+/* ---------------- 排曲（含“先保存点击前改动 + 结果漂移对账”） ---------------- */
+
+function handleDrift(data, solvedSet, latestSet) {
+  const added = [...latestSet].filter((k) => !solvedSet.has(k)).sort();
+  const removed = [...solvedSet].filter((k) => !latestSet.has(k)).sort();
+
+  // 关键：保留最新孔位，绝不用旧响应的 actual_holes 覆盖本地最新状态
+  state.actual = new Set(latestSet);
+
+  if (data.solvable) {
+    // 收起旧排法的待打标记（清空待打层、标 stale），摆放卡片保留供对照
+    data.pending_holes = [];
+    data.pending_count = 0;
+    data.stale = true;
+    state.lastResult = data;
+    renderResult(data);
+  } else {
+    state.lastResult = data;
+    renderResult(data);
+  }
+  renderMap();
+
+  const fmt = (ks) =>
+    ks
+      .slice(0, 6)
+      .map((k) => k.replace(",", "·"))
+      .join("、") + (ks.length > 6 ? ` 等 ${ks.length} 格` : "");
+  const detailParts = [];
+  if (added.length) detailParts.push(`最新孔位比求解快照多 ${added.length} 格（${fmt(added)}）`);
+  if (removed.length) detailParts.push(`最新孔位比求解快照少 ${removed.length} 格（${fmt(removed)}）`);
+  if (!detailParts.length) detailParts.push("最新孔位与求解时快照不一致");
+  $("driftDetail").textContent = `${detailParts.join("；")}。`;
+  $("driftBanner").hidden = false;
+  showToast("排曲结果与最新孔位不一致：已保留最新孔位并收起待打标记，请重新排曲。", "err");
+
+  if ($("autoRearrange").checked) {
+    // 自动模式：交给 arrange 的 finally 统一补一轮（与 autoQueued 同路径，不重复触发）
+    state.autoQueued = true;
+  }
 }
 
 async function arrange() {
@@ -367,8 +780,35 @@ async function arrange() {
     showFormError("表单校验未通过：\n" + errors.slice(0, 12).join("\n"));
     return;
   }
-  setBusy(true);
+  // 已有一轮排曲在途（含“点击前保存”阶段）时忽略重复点击；孔位图改孔不受此限
+  if (state.arrangeInFlight) return;
+
+  // 1) 点重排前：失败批未处理 → 本轮不求解
+  if (state.failed.size > 0) {
+    const msg =
+      `有 ${state.failed.size} 格的整批写入失败并已回滚（孔位图红标）。` +
+      `请先点击“重试整批保存”，待状态条显示已保存后再排曲；本轮不求解。`;
+    showFormError(msg);
+    showToast(msg, "err");
+    renderSaveBar();
+    return;
+  }
+
+  state.arrangeInFlight = true;
+  state.autoQueued = false;
+  setArrangeBusy(true);
+  hideDriftBanner();
+
   try {
+    // 2) 先把这次点击之前尚未入账的合批改动全部落盘，再用保存后的整带求解
+    const before = await batcher.flushAll();
+    if (!before.ok) {
+      const msg = `点击重排前的改动未能全部写入 SQLite（${before.error || "保存失败"}）。整批已回滚、保留待重试，本轮不求解。`;
+      showFormError(msg);
+      showToast(msg, "err");
+      return;
+    }
+
     const resp = await fetch("/api/arrange", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
@@ -379,8 +819,32 @@ async function arrange() {
       showFormError(data?.error || `排曲请求失败（HTTP ${resp.status}）`);
       return;
     }
+
+    // 3) 求解期间用户后点的改动仍在合批队列里：结果到达时把它们也入账，
+    //    这些改动按约定留给下一轮排曲使用。
+    await batcher.flushAll();
+
+    // 4) 取服务端当前权威孔位，与本次求解所用快照 data.actual_holes 对账
+    const solvedSet = new Set((data.actual_holes || []).map(([c, t]) => cellKey(c, t)));
+    let latestSet = new Set(state.actual);
+    try {
+      const sresp = await fetch("/api/state");
+      const sdata = await sresp.json().catch(() => null);
+      if (sdata && sdata.ok) {
+        latestSet = new Set((sdata.punches || []).map(([c, t]) => cellKey(c, t)));
+      }
+    } catch (_err) {
+      // 对账请求失败时沿用本地最近确认集
+    }
+
+    if (!setsEqual(solvedSet, latestSet)) {
+      handleDrift(data, solvedSet, latestSet);
+      return;
+    }
+
+    // 快照与最新一致：正常采纳结果
     state.lastResult = data;
-    state.actual = new Set((data.actual_holes || []).map(([c, t]) => cellKey(c, t)));
+    state.actual = new Set(solvedSet);
     renderMap();
     renderResult(data);
     if (data.solvable) {
@@ -394,61 +858,16 @@ async function arrange() {
   } catch (err) {
     showFormError(`网络错误，无法连接排曲服务：${err.message}`);
   } finally {
-    setBusy(false);
+    state.arrangeInFlight = false;
+    setArrangeBusy(false);
+    if (state.autoQueued && $("autoRearrange").checked) {
+      state.autoQueued = false;
+      arrange();
+    }
   }
 }
 
-function applyPunchesResponse(data) {
-  state.actual = new Set((data.punches || []).map(([c, t]) => cellKey(c, t)));
-  // 依据最近一次排曲计划，本地重算待打集合（已实打的计划格转为实打样式）
-  const r = state.lastResult;
-  if (r && r.solvable) {
-    const planned = (r.planned_holes || []).map(([c, t]) => cellKey(c, t));
-    r.pending_holes = planned
-      .filter((k) => !state.actual.has(k))
-      .map((k) => k.split(",").map(Number));
-    r.pending_count = r.pending_holes.length;
-    r.actual_count = state.actual.size;
-  }
-  renderMap();
-}
-
-async function recordPunch(c, t) {
-  try {
-    const resp = await fetch("/api/punches", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ col: c, track: t }),
-    });
-    const data = await resp.json().catch(() => null);
-    if (!resp.ok || !data || !data.ok) {
-      showToast(data?.error || "记录实打孔失败", "err");
-      return;
-    }
-    applyPunchesResponse(data);
-    showToast(`已补记实打孔：列 ${c} · 音轨 ${t}（SQLite 共 ${data.punches.length} 个）。`, "ok");
-    if ($("autoRearrange").checked) {
-      await arrange();
-    }
-  } catch (err) {
-    showToast(`网络错误：${err.message}`, "err");
-  }
-}
-
-async function deletePunch(c, t) {
-  try {
-    const resp = await fetch(`/api/punches?col=${c}&track=${t}`, { method: "DELETE" });
-    const data = await resp.json().catch(() => null);
-    if (!resp.ok || !data || !data.ok) {
-      showToast(data?.error || "删除实打孔失败", "err");
-      return;
-    }
-    applyPunchesResponse(data);
-    showToast(`已删除实打孔：列 ${c} · 音轨 ${t}。`, "");
-  } catch (err) {
-    showToast(`网络错误：${err.message}`, "err");
-  }
-}
+/* ---------------- 状态加载 / 清空 ---------------- */
 
 async function loadState() {
   try {
@@ -459,6 +878,7 @@ async function loadState() {
       const badge = $("dbStatus");
       badge.textContent = `SQLite 已连接 · ${data.count} 个实打孔`;
       badge.className = "db-badge ok";
+      recomputeResultPending();
       renderMap();
     }
   } catch (err) {
@@ -469,21 +889,26 @@ async function loadState() {
 }
 
 async function resetAll() {
-  if (!window.confirm("确定清空 SQLite 中全部实打孔吗？\n（表单里填写的已有孔会在下次排曲时重新写入）")) return;
+  if (
+    !window.confirm(
+      "确定清空 SQLite 中全部实打孔吗？\n（表单里填写的已有孔会在下次排曲时重新写入；本地尚未保存的合批改动也会一并丢弃）"
+    )
+  ) {
+    return;
+  }
   try {
     const resp = await fetch("/api/reset", { method: "POST" });
-    const data = await resp.json();
-    if (!resp.ok || !data.ok) {
-      showToast(data.error || "清空失败", "err");
+    const data = await resp.json().catch(() => null);
+    if (!resp.ok || !data || !data.ok) {
+      showToast(data?.error || "清空失败", "err");
       return;
     }
+    batcher.reset();
     state.actual.clear();
-    if (state.lastResult && state.lastResult.solvable) {
-      // 清空后所有计划孔重新成为待打
-      state.lastResult.pending_holes = (state.lastResult.planned_holes || []).map((p) => p.slice());
-      state.lastResult.pending_count = state.lastResult.pending_holes.length;
-      state.lastResult.actual_count = 0;
-    }
+    state.lastResult = null;
+    hideDriftBanner();
+    $("resultPanel").innerHTML =
+      '<p class="hint">已清空全部实打孔与本地待存改动。填写表单后点击“① 排曲：最少占列”重新开始。</p>';
     renderMap();
     showToast("已清空全部实打孔。", "ok");
   } catch (err) {
@@ -495,18 +920,13 @@ async function resetAll() {
 
 function bindEvents() {
   $("addPhraseBtn").addEventListener("click", () => addPhrase());
-  $("arrangeBtn").addEventListener("click", arrange);
-  $("rearrangeBtn").addEventListener("click", arrange);
+  $("arrangeBtn").addEventListener("click", () => arrange());
+  $("rearrangeBtn").addEventListener("click", () => arrange());
   $("resetBtn").addEventListener("click", resetAll);
+  $("retrySaveBtn").addEventListener("click", () => batcher.retryFailed());
+  $("driftRearrangeBtn").addEventListener("click", () => arrange());
 
-  $("deleteModeBtn").addEventListener("click", () => {
-    state.deleteMode = !state.deleteMode;
-    const btn = $("deleteModeBtn");
-    btn.classList.toggle("active", state.deleteMode);
-    btn.setAttribute("aria-pressed", String(state.deleteMode));
-    btn.textContent = `删除实打孔：${state.deleteMode ? "开" : "关"}`;
-    renderMap();
-  });
+  $("deleteModeBtn").addEventListener("click", toggleDeleteMode);
 
   $("phraseList").addEventListener("input", (e) => {
     const target = e.target;
@@ -541,16 +961,7 @@ function bindEvents() {
     if (!cellEl) return;
     const c = Number(cellEl.dataset.c);
     const t = Number(cellEl.dataset.t);
-    if (state.deleteMode) {
-      if (state.actual.has(cellKey(c, t))) deletePunch(c, t);
-      else showToast("该格不是实打孔，无需删除。", "");
-      return;
-    }
-    if (state.actual.has(cellKey(c, t))) {
-      showToast(`列 ${c} · 音轨 ${t} 已是实打孔（如需删除请开启删除模式或右键）。`, "");
-      return;
-    }
-    recordPunch(c, t);
+    handleCellClick(c, t);
   });
   inner.addEventListener("contextmenu", (e) => {
     const cellEl = e.target.closest(".cell");
@@ -558,7 +969,11 @@ function bindEvents() {
     e.preventDefault();
     const c = Number(cellEl.dataset.c);
     const t = Number(cellEl.dataset.t);
-    if (state.actual.has(cellKey(c, t))) deletePunch(c, t);
+    if (effectivePunched(cellKey(c, t))) {
+      setCellIntent(c, t, false);
+    } else {
+      showToast(`列 ${c} · 音轨 ${t} 当前没有可删除的实打孔。`, "");
+    }
   });
   inner.addEventListener("mouseover", (e) => {
     const cellEl = e.target.closest(".cell");
@@ -569,10 +984,21 @@ function bindEvents() {
     }
     const c = Number(cellEl.dataset.c);
     const t = Number(cellEl.dataset.t);
-    const k = cellKey(c, t);
-    let status = "空格";
-    if (state.actual.has(k)) status = "实打孔";
-    else if (cellEl.classList.contains("is-pending")) status = "待打格（点击补记）";
+    const view = cellView(cellKey(c, t));
+    let status;
+    if (view.kind === "actual") status = "实打孔";
+    else if (view.kind === "dirty-add") {
+      status =
+        view.save === "failed" ? "待入账补记（保存失败，可重试）"
+        : view.save === "saving" ? "待入账补记（保存中）"
+        : "待入账补记（停手自动保存）";
+    } else if (view.kind === "dirty-del") {
+      status =
+        view.save === "failed" ? "待入账删孔（保存失败，可重试）"
+        : view.save === "saving" ? "待入账删孔（保存中）"
+        : "待入账删孔（停手自动保存）";
+    } else if (cellEl.classList.contains("is-pending")) status = "待打格（点击补记）";
+    else status = "空格";
     hover.textContent = `悬停：列 ${c} / 音轨 ${t} — ${status}`;
   });
 
@@ -618,3 +1044,18 @@ function init() {
 }
 
 document.addEventListener("DOMContentLoaded", init);
+
+/* 自动化实测钩子（jsdom 冒烟/回归使用；不影响正常页面） */
+if (typeof window !== "undefined") {
+  window.__tape = {
+    state,
+    batcher,
+    arrange,
+    handleCellClick,
+    setCellIntent,
+    cellView,
+    effectivePunched,
+    cellKey,
+    flushAll: () => batcher.flushAll(),
+  };
+}

@@ -8,6 +8,9 @@ GET  /api/state         读取 SQLite 中全部实打孔
 POST /api/arrange       校验表单 → 把表单已有孔幂等写入 SQLite →
                         用 SQLite 中全部实打孔作为旧孔约束求解最少占列排法
 POST /api/punches       点格补记实打孔（单个或批量），写入 SQLite
+POST /api/batch-punches 关闭自动重排时的合批写入：
+                        `{"ops":[{"col":c,"track":t,"action":"add|remove"},...]}`；
+                        同格只存最后状态，整批一个事务，任一失败整批回滚
 DELETE /api/punches     删除一个/一批实打孔（删除模式或右键）
 POST /api/reset         清空全部实打孔（测试/重开场景用）
 
@@ -17,6 +20,7 @@ POST /api/reset         清空全部实打孔（测试/重开场景用）
 from __future__ import annotations
 
 import os
+import sqlite3
 from pathlib import Path
 from typing import Any
 
@@ -161,6 +165,74 @@ def create_app() -> Flask:
             raise ApiError("没有要记录的坐标")
         storage.add_punches(cells, source="click")
         return jsonify({"ok": True, "punches": storage.punch_cells()})
+
+    @app.post("/api/batch-punches")
+    def batch_punches():
+        """合批写入连续点格产生的补记/删孔。
+
+        请求体 ``{"ops": [{"col": c, "track": t, "action": "add"|"remove"}, ...]}``
+        （也接受 ``[c, t, "add"]`` 三元组）。坐标先全部校验，任一非法即 400
+        且不触碰数据库；合法批次交给 ``storage.apply_cell_batch`` 在单个事务
+        内落库，同格最后动作生效。事务内任一写入失败 → 整批回滚并返回 500，
+        前端把整批保留为“待重试”，本轮不排曲。
+        """
+        payload = request.get_json(silent=True) or {}
+        raw_ops = payload.get("ops")
+        if not isinstance(raw_ops, list) or not raw_ops:
+            raise ApiError("缺少非空 ops 数组：每项为 {col, track, action}")
+
+        ops: list[tuple[int, int, str]] = []
+        for i, op in enumerate(raw_ops):
+            if isinstance(op, dict):
+                col = _int(op.get("col"), f"批次第 {i + 1} 格的列号", 1, MAX_COLUMNS)
+                track = _int(
+                    op.get("track"), f"批次第 {i + 1} 格的音轨号", 1, MAX_TRACKS
+                )
+                action_raw = op.get("action", "add")
+            elif isinstance(op, (list, tuple)) and len(op) >= 3:
+                col = _int(op[0], f"批次第 {i + 1} 格的列号", 1, MAX_COLUMNS)
+                track = _int(op[1], f"批次第 {i + 1} 格的音轨号", 1, MAX_TRACKS)
+                action_raw = op[2]
+            else:
+                raise ApiError(
+                    f"批次第 {i + 1} 项格式错误：应为 {{col,track,action}} 或 [列,音轨,动作]"
+                )
+            action = str(action_raw or "add").strip().lower()
+            if action in ("add", "put", "upsert", "1"):
+                action = "add"
+            elif action in ("remove", "delete", "del", "0"):
+                action = "remove"
+            else:
+                raise ApiError(
+                    f"批次第 {i + 1} 格动作 {action_raw!r} 无效（应为 add 或 remove）"
+                )
+            ops.append((col, track, action))
+
+        try:
+            stats = storage.apply_cell_batch(ops, source="batch")
+        except sqlite3.Error as exc:
+            # 存储层已随事务上下文回滚；这里明确告知前端整批未入账、可重试。
+            app.logger.warning("合批写入失败，整批已回滚（%d 格）：%s", len(ops), exc)
+            return jsonify(
+                {
+                    "ok": False,
+                    "error": (
+                        f"整批 {len(ops)} 格写入失败，事务已全部回滚，改动保留待重试：{exc}"
+                    ),
+                    "rolled_back": True,
+                    "failed_ops": [
+                        {"col": c, "track": t, "action": a} for c, t, a in ops
+                    ],
+                }
+            ), 500
+
+        return jsonify(
+            {
+                "ok": True,
+                "punches": storage.punch_cells(),
+                "batch": stats,
+            }
+        )
 
     @app.delete("/api/punches")
     def delete_punches():

@@ -4,8 +4,12 @@
 已有孔坐标和按演奏顺序排列的乐句（≤12 句，每句用**相对列号 + 音轨**标孔），
 求解器在“乐句不重叠、相邻两句空列不超过所填上限、每个旧孔都与新曲列/音轨对齐”的
 约束下，找出**从首孔到末孔占列最少**的整句平移排法；孔位图上标出待打格，
-点格即可把实打孔补记进 SQLite，再用全部实打孔重排。排不成时给出无解原因、
-保留实打孔并清除待打标记。使用 Docker Compose 一键启动。
+点格即可把实打孔**合批**写入 SQLite（同一格一批只存最后状态、停手自动保存、
+未入账格单独标明），点重排先落盘点击前改动再用整带实打孔求解；求解期间的
+后续改动可在结果到达前入账、留到下一轮；结果与最新孔位不一致时保留最新孔位、
+收起待打标记并提示重排；批次任一格写入失败则整批回滚、红标留待重试且本轮不求解。
+排不成时给出无解原因、保留实打孔并清除待打标记。使用 Docker Compose 一键启动，
+可直接从孔位图完成整套演示。
 
 ---
 
@@ -49,15 +53,43 @@ python3 -m app.server
 4. **排曲**：点击“① 排曲：最少占列”。结果区给出最少占列数、首/末孔列、
    每句平移后的起始列与全部孔坐标、相邻两句空列数核对表；孔位图用
    彩色虚线格标出**待打格**（按乐句着色）。
-5. **点格补记实打孔**：左键点击孔位图任意格即把该坐标写入 SQLite
-   （`source=click`），格子立即变为实打样式；点击待打格即记录计划内打孔，
-   点击空格可补记计划外的真实孔。开启“删除实打孔”模式或在实打孔上右键可删除。
-6. **用全部实打孔重排**：点击“② 用 SQLite 全部实打孔重排”（或勾选
-   “补记后自动重排”）。服务端以 SQLite 中**所有**实打孔（表单旧孔 +
-   历次点格补记）为硬约束重新求最优排法。
-7. **无解处理**：若约束不可行，页面显示中文无解原因，待打层清空、
+5. **点格补记/删孔（默认手动模式：合批写入）**：
+   勾选框“补记后自动重排”**默认关闭**。此时左键点击孔位图任意格不会立即发请求，
+   而是在本地把该格的最终意图（补记 `add` / 删孔 `remove`）记入合批队列：
+   - **同格一批只存最后状态**：同一停手窗口内对同一格连续补记、撤销、删孔、再补记，
+     队列里只保留最后一个动作；
+   - **停手自动保存**：停止操作约 0.6 秒后，整批 ops 经
+     `POST /api/batch-punches` 一次性写入；服务端在**单个 SQLite 事务**内执行
+     UPSERT/DELETE，并再次按格去重（兜底），因此 12 次连点 = **1 个 HTTP 请求、
+     1 个事务、12 条写语句**（旧的逐格 `/api/punches` 路径则是 12 个请求/事务）；
+   - **未入账格子单独标明**：已改未存的补记格显示琥珀斜纹 + 角点（`is-dirty-add`，
+     `data-save="queued"`），待删格显示红杠虚线（`is-dirty-del`），保存中为
+     `data-save="saving"` 脉冲；地图下方状态条实时显示“合并 N 格 / 保存中 / 已保存”。
+   - 点击待打格即记录计划内打孔，点击空格可补记计划外的真实孔；开启“删除实打孔”
+     模式或在实打孔上右键可删孔。同一批内补记后立刻删同一格，最终以删除为准。
+6. **点“② 用 SQLite 全部实打孔重排”的完整时序**：
+   1. 若存在上一批失败、尚未重试的格子 → **直接拦截，本轮不求解**，表单区与状态条
+      提示先点“重试整批保存”；
+   2. `flushAll()` 取消防抖并串行排空队列：**这次点击之前**的全部改动先整批落盘
+      （批次串行，保存在途时仍可继续点格，新改动进入下一批，不会乱序覆盖）；
+   3. 再发 `POST /api/arrange`，服务端把表单旧孔幂等并入后，以 SQLite 中**保存后的
+      整带实打孔**为硬约束求解；响应的 `actual_holes` 即“求解时快照”；
+   4. 结果等待期间用户**后点的改动**继续走合批队列；结果到达时前端再排空队列并
+      `GET /api/state` 取最新权威孔位，与求解快照逐格对账；
+   5. 若两者**一致** → 正常渲染新排法与待打格；若**不一致**（求解期间孔位变了）→
+      **保留最新孔位**（不用旧响应覆盖 `state.actual`）、把旧结果的 `pending_holes`
+      清空并标 `stale`（孔位图彩色待打层收起、计划格转为普通网格）、结果面板显示
+      琥珀色 stale 说明、地图上方弹出漂移横幅“孔位与求解时不同”，列出多/少的格子，
+      点“按最新孔位重新排曲”即进入下一轮（自动重排勾选时会自动再来一轮）。
+   - 后点但在本轮快照之后才入账的改动，按约定**留到下一轮排曲**使用。
+7. **整批失败与重试**：批次中任一格写入失败（如磁盘/约束/触发器故障），服务端事务
+   回滚整批并返回 HTTP 500 + `rolled_back:true` + 全部 `failed_ops`；前端把该批快照
+   移入 `state.failed`，三格（及同批其他格）全部加红圈 `is-dirty-fail` 与 `!` 角标，
+   状态条变红并出现“重试整批保存”。失败批未清空前点排曲不会发 `/api/arrange`；
+   点重试后整批重新提交，成功即转实打样式。
+8. **无解处理**：若约束不可行，页面显示中文无解原因，待打层清空、
    待打计数归零，SQLite 中的实打孔全部保留并继续绘制。
-8. “清空全部实打孔”按钮（带确认）可清空 SQLite，便于换场景/重测。
+9. “清空全部实打孔”按钮（带确认）可清空 SQLite 与本地待存队列，便于换场景/重测。
 
 页面打开时会先 `GET /api/state`，把 SQLite 中已有的实打孔直接画在图上，
 因此重启容器/服务后记录不丢。
@@ -109,10 +141,31 @@ python3 -m app.server
 | `GET` | `/` | 网页 |
 | `GET` | `/api/health` | 健康检查（含 DB 路径与实打孔数） |
 | `GET` | `/api/state` | SQLite 全部实打孔 `{punches:[[col,track],...], detail:[...]}` |
-| `POST` | `/api/arrange` | 校验并求解；表单 `existing_holes` 幂等写入 SQLite 后，以全部实打孔为约束 |
-| `POST` | `/api/punches` | 补记：`{"col":c,"track":t}` 或 `{"cells":[[c,t],...]}` |
+| `POST` | `/api/arrange` | 校验并求解；表单 `existing_holes` 幂等写入 SQLite 后，以全部实打孔为约束；响应 `actual_holes` 为求解时快照 |
+| `POST` | `/api/punches` | 旧版单格/批量补记：`{"col":c,"track":t}` 或 `{"cells":[[c,t],...]}`（保留兼容） |
+| `POST` | `/api/batch-punches` | **合批写入**：`{"ops":[{"col":c,"track":t,"action":"add\|remove"},...]}`（也接受 `[c,t,"add"]`）；同格最后动作生效，整批单事务；成功返回全量 `punches` 与 `batch:{cells,adds,removes}`；坐标非法 400 且不写库；事务失败 500 + `rolled_back:true` |
 | `DELETE` | `/api/punches` | 删除：JSON `{col,track}` / `{cells}` 或 query `?col=&track=` |
 | `POST` | `/api/reset` | 清空全部实打孔 |
+
+`POST /api/batch-punches` 请求示例（12 次连点在前端合并后的形态；同格以最后动作准）：
+
+```json
+{
+  "ops": [
+    {"col": 1, "track": 1, "action": "add"},
+    {"col": 2, "track": 1, "action": "add"},
+    {"col": 7, "track": 1, "action": "add"},
+    {"col": 7, "track": 1, "action": "remove"}
+  ]
+}
+```
+
+失败响应（整批回滚，前端据此保留红标待重试）：
+
+```json
+{"ok": false, "rolled_back": true, "error": "整批 4 格写入失败，事务已全部回滚……",
+ "failed_ops": [{"col": 1, "track": 1, "action": "add"}, "..."]}
+```
 
 `POST /api/arrange` 请求示例：
 
@@ -147,67 +200,138 @@ python3 -m app.server
 ├── app/
 │   ├── __init__.py
 │   ├── solver.py           # 排曲 CSP + DP + 分支限界（含暴力对照预言机）
-│   ├── storage.py          # SQLite punches 表与 CRUD（WAL）
-│   └── server.py           # Flask 路由、坐标/限额校验、API
-├── templates/index.html     # 单页界面
-├── static/app.js           # 乐句编辑、孔位图渲染、点格补记、重排、无解展示
-├── static/styles.css       # 样式（含 12 乐句配色、粘性标尺/音轨标签）
+│   ├── storage.py          # SQLite punches 表 CRUD（WAL）+ apply_cell_batch 单事务合批
+│   └── server.py           # Flask 路由、坐标/限额校验、/api/batch-punches 原子合批
+├── templates/index.html     # 单页界面（合批状态条、漂移横幅、新图例）
+├── static/app.js           # 乐句编辑、孔位图渲染、SaveBatcher 合批队列、
+│                           # 漂移对账、点格/删孔、重排、无解展示
+├── static/styles.css       # 样式（含 12 乐句配色、粘性标尺、待入账/失败标记）
 ├── data/.gitkeep           # 本地 SQLite 目录（db 文件被 gitignore）
 └── tests/
     ├── test_solver.py      # 求解器单测 + 400 组暴力 fuzz
     ├── test_api.py         # Flask test_client + 临时 SQLite 的 8 个 API 测试
-    └── verify_flow.py      # 对运行中服务的 31 项 HTTP 端到端实测脚本
+    ├── test_batching.py    # 合批 8 测：同格最后状态、单事务计数、触发器整批回滚、
+    │                       #   API 400/500/重试（CountingConn 统计 commit/写语句）
+    ├── verify_flow.py      # 对运行中服务的 31 项 HTTP 端到端实测脚本
+    ├── verify_batching.py  # 合批三项实测（写库次数/重排前后改同格/整批失败回滚）25 项
+    └── js/
+        └── batch_dom_test.js  # jsdom 加载真实 index.html+app.js：mock 协议 47 项
+                               #   （合批请求数、同格合并、漂移时序、失败重试、在途改孔）
+                               #   与 --live 真实服务 8 项（真实点击 + 触发器回滚）
 ```
 
 ---
 
-## 六、交付前验证记录（本环境实际执行）
+## 六、交付前验证记录（本次合批改造，本环境实际执行）
 
-> 沙箱内**没有 docker / docker compose 可执行文件、也无 root**，
-> 因此未能在此机器上真正 `docker compose build/up`；改为用与 Dockerfile
-> 完全相同的 gunicorn 命令、按 `requirements.txt` 同版本依赖在本地起服务实测。
+> 沙箱内**没有 docker / docker compose / dockerd，也无 root**（已全盘查找，
+> 仅有 Node 镜像自带的 `docker-entrypoint.sh`，非 Docker 运行时），因此仍未能
+> 在此机器真正 `docker compose build/up`；改为用与 Dockerfile CMD **完全相同**
+> 的 gunicorn 27.0.1（1 worker + 4 threads）、按 `requirements.txt` 同版本
+> （Flask 3.1.3）在独立 venv 起服务实测；Compose/Dockerfile 另经 YAML 解析与
+> 一致性断言，容器 HEALTHCHECK 同款 `urllib` 探针实测退出码 0。
+> 运行时：Python 3.11.2、Node v22.23.4、jsdom 24.1.3（装在工作区外
+> `/tmp/jsdom-verify`，测试脚本本身入库于 `tests/js/`）。
 
-1. **后端自动化测试**：`PYTHONPATH=/tmp/pylibs:/workspace python3 -m unittest discover -s tests`
-   → **19 个测试全部 OK**（求解器 11 个，含 400 组随机小实例与暴力枚举
-   最优 span 逐组一致；API 8 个，覆盖排曲、SQLite 写入、点格后重排、
-   换位、无解保留数据、400 校验、删除/重置、坐标越界）。
-2. **HTTP 端到端实测**：`python3 tests/verify_flow.py http://127.0.0.1:8000`
-   → **31/31 PASS**，关键实测链路：
-   - 示例表单（24 列×6 轨、2 句、2 个旧孔）排曲得最少占列 10
-     （第 2–11 列）、6 个待打格；点击首个待打格 `(2,1)` 后
-     `GET /api/state` 查到 SQLite 记录，重排后该格移出待打列表。
-   - **补记后换位**：最小场景（20×1、G=5、两个单孔句、旧孔列 6）首次
-     最优为 A=列6、B=列7（span=2）；补记额外实打孔 `(列8,轨1)` 后重排，
-     结果变为 **A=列6、B=列8（span=3）**，脚本断言前后起始列确实不同且
-     新排法覆盖全部实打孔。
-   - **无解**：音轨 2 旧孔无乐句使用 → `solvable:false` + 中文原因，
-     `pending_holes=[]`、摆放清空，`/api/state` 仍保留 `(5,2)`；
-     另验证 G=0 且锚点相距 4 的搜索型无解。
-   - **上限冒烟**：500 列 × 20 轨 × 12 句、无旧孔 → span=60（理论零空列最优），
-     耗时约毫秒级（脚本阈值 5s）。
-3. **前端 DOM 交互冒烟**：用 jsdom 加载真实 `index.html`/`app.js`，
-   并把页面 `fetch` 代理到上述真实 gunicorn → **22/22 PASS、无未捕获 JS 错误**：
-   渲染 2 张乐句卡与 24×6=144 格、排曲后 6 个待打格、点击 `(2,1)` 写入
-   后端并变实打样式、本地待打数 6→5、重排后仍为 5；无解时红色横幅显示
-   原因且待打格清零、SQLite 保留实打孔；删除模式开关正常。
-4. **求解器规模压测**：60 组随机大实例（最高 500×20×12 句、400 旧孔）
-   全部毫秒级返回（多为前置条件判无解，最慢 2.3ms）；另生成 104 个
-   “先构造可行排法再反推旧孔”的较大实例，求解器**全部有解且 span 不劣于
-   构造解**，最慢 529ms。
-5. **交付文件核对**：`docker-compose.yml` 与 `Dockerfile` 经 YAML/指令
-   静态解析核对（端口、卷、构建上下文、`app.server:app` 入口一致）；
-   `node --check static/app.js`、`python3 -m py_compile` 全部通过；
-   `git diff --check` 干净，运行期 `data/tape.db*` 已被 `.gitignore` 忽略。
+### 实测矩阵（完工前最后一次全量运行，全部通过）
 
-复现实验：
+| 层 | 命令 | 结果 |
+|---|---|---|
+| Python 自动化 | `/tmp/tape-venv/bin/python -m unittest discover -s tests` | **27/27 OK**（求解器 11 含 400 组暴力 fuzz；旧 API 8；新增合批 8） |
+| 旧链路 HTTP E2E | `python tests/verify_flow.py http://127.0.0.1:8012` | **31/31 PASS**（原有排曲/换位/无解/上限链路无回归） |
+| 合批 HTTP 实测 | `python tests/verify_batching.py http://127.0.0.1:8012` | **25/25 PASS** |
+| 前端协议（jsdom mock） | `NODE_PATH=/tmp/jsdom-verify/node_modules node --no-warnings tests/js/batch_dom_test.js` | **50/50 PASS**（A 合批计数/B 漂移时序/C 失败重试/D 在途改孔/E 自动模式） |
+| 前端 + 真实服务 | `... batch_dom_test.js --live http://127.0.0.1:8012` | **8/8 PASS**（真实点击、真实 gunicorn、真实 SQLite 触发器回滚/重试） |
+
+合计 **141 项断言/测试全部通过**。
+
+### 题目要求三项关键实测的具体数字与证据
+
+1. **实测连点的写库次数**：jsdom `--live` 中对真实页面连续点击 12 个不同格，
+   拦截页面 `fetch` 计数：`/api/batch-punches` **仅 1 个请求**（0.6s 停手防抖
+   合批），随后 `GET /api/state` 核对 SQLite 落库 12 孔。后端用 `CountingConn`
+   代理统计同一批：**1 个数据连接（=1 个事务）、12 条写语句、1 次 commit、
+   0 次 rollback**（`tests/test_batching.py::test_burst_is_single_transaction...`
+   断言）。对照旧路径逐格 `POST /api/punches`：`verify_batching [1]` 实测
+   12 次连点 = **12 个 HTTP 请求、12 个独立事务**。同格 `add→remove→add`
+   一批的服务端 stats 为 `{cells:1,adds:1,removes:0}`，最终只存最后状态；
+   jsdom 场景 A 另测同一防抖窗口内 `add (15,1)` → 开删除模式 → 再点同一格，
+   第二批请求体只有 1 条 `(15,1,"remove")`，该格从未入库、总数保持 12。
+2. **重排前后改同一格**：jsdom 场景 B 用“第二轮 arrange 响应挂起”精确复现
+   时序。目标格 `X=(12,4)` 第一轮为待打；**重排前**点击 X 补记，批次入账后
+   X 变为 `is-actual is-planned-actual`；点②发起第二轮（其求解快照
+   `actual_holes=[[6,2],[10,3],[12,4]]` 含 X），请求在途时切删除模式再点
+   **同一格 X**，删除批次先入账（最新库不含 X）；放行第二轮后前端对账
+   快照 ≠ 最新 → 断言：漂移横幅出现且文案点名“少 1 格（12·4）”、图上
+   `.is-pending` 数量归零（**收起待打标记**）、X 的类既非 `is-actual` 也非
+   `is-pending`（**保留最新删除孔位**）、`lastResult.stale===true`、
+   结果面板出现 `.stale-banner`、统计行提示重新排曲；点“按最新孔位重新排曲”
+   触发第三轮（mock 返回与最新库一致的结果）后 X 恢复待打、横幅隐藏。
+   HTTP 层 `verify_batching [2]` 用最小换位场景（20×1、G=5、旧孔 (6,1)、
+   两个单孔句）验证：首排 `[6,7]`、X=(7,1) 待打；重排前 X 合批补记 →
+   第二轮以保存后的 `{(6,1),(7,1)}` 求解仍为 `[6,7]` 且 X 移出待打；
+   结果后对 X 删孔入账，第二轮快照 `[(6,1),(7,1)]` 与最新 `[(6,1)]`
+   判异（即前端漂移判据）；第三轮用最新整带 `{(6,1)}` 求解，X 重新成为
+   待打——**后点改动留到下一轮排曲再用**。场景 D 额外验证“等待保存时继续
+   改孔”：第一批 `add(5,5)` 被闸门挂起时，排队 `remove(5,5)+add(6,6)`
+   进入串行的第二批；两批完成后最终库恰为 `{(6,6)}`，证明同格跨批顺序与
+   不丢更新。
+3. **整批保存失败（整批回滚、留待重试、这轮不求解）**：
+   - 后端单测用 SQLite 触发器 `BEFORE INSERT ON punches WHEN NEW.col=37
+     BEGIN SELECT RAISE(ABORT,...) END` 让批次第 2 格失败：
+     `apply_cell_batch([(11,1,add),(37,1,add),(12,1,add)])` 抛出
+     `sqlite3.Error`，同批先插入的 (11,1) 与未执行的 (12,1) **均不在库**；
+     CountingConn 测得失败连接 **rollback=1、commit=0**。API 实测返回
+     **HTTP 500 + `ok:false` + `rolled_back:true` + 3 个 `failed_ops`**，
+     `GET /api/state` 为 `[]`；非法坐标（999）/非法动作/空 ops 在路由校验
+     阶段返回 400 且完全不触库。
+   - 真实服务 E2E（`verify_batching [3]`，对 gunicorn 打开的同一个
+     `/tmp/tape-final/tape.db` 建触发器）复现同一链路；删触发器后同批
+     重试 → 200，库为 `[[11,1],[12,1],[37,1]]`，期间 `/api/health` 正常。
+   - 真实 UI（jsdom live，`node:sqlite` 建/删触发器）：页面连点
+     `(20,1),(22,1),(21,1)`（故障列 22）→ 三个格子带
+     `data-save="failed"` 与 `is-dirty-fail` 红圈 `!` 角标、状态条
+     `data-state="error"`、“重试整批保存”按钮出现，真实库 count=0；
+     删除触发器后点重试 → 3 格全部入账并转实打样式。mock 场景 C 另断言：
+     失败批仍在 `failed` 中时点“① 排曲”，**页面不发出 `/api/arrange`**
+     （`arrangeCalls=0`），表单错误区提示先重试；重试成功后排曲正常发出。
+
+### 回归与交付物核对
+
+- 原有求解器 11 个测试（含 400 组随机小实例与暴力枚举最优 span 逐组一致、
+  换位代数、G=0 冲突、音轨缺失、越界、确定性）与旧 API 8 测全部继续通过；
+  `verify_flow.py` 31 项全绿，保留关键旧链路证据：示例表单排曲 span=10、
+  6 个待打格；补记 `(8,1)` 后换位 `[6,7]→[6,8]`（span 2→3）；两类无解
+  中文原因且实打孔保留；500×20×12 句无旧孔 span=60、毫秒级。
+- `node --check static/app.js` 通过；`python3 -m py_compile app/*.py
+  tests/*.py` 通过；`docker-compose.yml` 经 PyYAML 解析并断言
+  build context=`.`/dockerfile、`8000:8000`、`TAPE_DB_PATH=/app/data/tape.db`、
+  `tape-data:/app/data` 与命名卷 `paper-tape-data`；`Dockerfile` 断言
+  `python:3.12-slim`、依赖固定版本、非 root `tape`(uid 10001)、
+  HEALTHCHECK、CMD `gunicorn ... app.server:app` 一致；容器同款健康探针
+  对实测服务退出码 0。
+- 本次所有运行期数据库均通过 `TAPE_DB_PATH` 指向 `/tmp` 临时目录，
+  仓库 `data/` 下无 db 产物；`data/*.db*` 已被 `.gitignore` 忽略。
+
+复现实验（依赖装在工作区之外；jsdom 脚本已入库，CI 可直接调用）：
 
 ```bash
-# 终端 A：起服务（或 docker compose up --build）
-PYTHONPATH=<flask安装目录> python3 -m gunicorn --bind 127.0.0.1:8000 app.server:app
-# 终端 B：
-python3 -m unittest discover -s tests -v
-python3 tests/verify_flow.py http://127.0.0.1:8000
-# jsdom 冒烟脚本在交付工作区之外的 /tmp/jsdom-smoke/smoke.js（依赖 jsdom）
+# 1) Python 依赖（与 requirements.txt 同版本；本机用 /tmp/tape-venv）
+python3 -m venv /tmp/tape-venv
+/tmp/tape-venv/bin/pip install Flask==3.1.3 gunicorn==27.0.1
+# 2) 起服务（与 Dockerfile CMD 相同；交付环境直接 docker compose up --build）
+TAPE_DB_PATH=/tmp/tape-demo/tape.db /tmp/tape-venv/bin/gunicorn \
+  --bind 127.0.0.1:8000 --workers 1 --threads 4 --timeout 60 app.server:app
+# 3) 后端测试 + 两套 HTTP 实测
+/tmp/tape-venv/bin/python -m unittest discover -s tests -v
+/tmp/tape-venv/bin/python tests/verify_flow.py http://127.0.0.1:8000
+/tmp/tape-venv/bin/python tests/verify_batching.py http://127.0.0.1:8000
+# 4) 前端 jsdom 协议测试（mock，无需服务；jsdom 装在独立空目录）
+mkdir -p /tmp/jsdom-verify && npm install --prefix /tmp/jsdom-verify jsdom@24.1.3
+NODE_PATH=/tmp/jsdom-verify/node_modules node --no-warnings tests/js/batch_dom_test.js
+# 5) 前端连通真实服务（含真实 SQLite 触发器回滚/重试）
+NODE_PATH=/tmp/jsdom-verify/node_modules node --no-warnings \
+  tests/js/batch_dom_test.js --live http://127.0.0.1:8000
 ```
 
 ---
@@ -215,17 +339,30 @@ python3 tests/verify_flow.py http://127.0.0.1:8000
 ## 七、未完成项 / 已知限制（如实说明）
 
 - **未在本沙箱实际执行 `docker compose up --build`**：环境中没有 Docker
-  运行时/CLI 且无 root 权限；Compose/Dockerfile 已做静态核对，容器启动命令
-  已用同版本依赖在本机 gunicorn 实测通过。在具备 Docker 的环境中建议先跑一次
-  `docker compose up --build` 做最终确认（首次构建需从 PyPI 拉依赖）。
-- **未做真实浏览器像素级视觉验证/截图**：前端用 jsdom 做了 DOM 结构与
-  事件级交互冒烟（并连通真实后端），但未在 Chromium 中核对滚动/粘性表头、
-  配色与动画的实际渲染；待打格底色使用了 `color-mix()`（现代浏览器支持，
-  并提供了 `rgba` 降级底色）。
-- 应用定位为**单工坊单磁带**：一个 SQLite 库、无多项目隔离、无登录鉴权；
-  多场景测试请用页面“清空全部实打孔”或 `POST /api/reset`（测试脚本即如此隔离）。
+  运行时/CLI/daemon 且无 root 权限（全盘未找到 docker/podman/buildah）；
+  Compose/Dockerfile 已做 YAML 与指令一致性静态核对，容器 CMD 已用
+  `requirements.txt` 同版本依赖的 gunicorn 1w/4t 在本机实测，HEALTHCHECK
+  同款探针通过。在具备 Docker 的环境中建议先跑一次 `docker compose up --build`
+  做最终确认（首次构建需从 PyPI 拉依赖）。
+- **未做真实浏览器像素级视觉验证/截图**：前端协议与事件级行为由入库的
+  `tests/js/batch_dom_test.js` 在 jsdom 中加载真实 `index.html`/`app.js`
+  验证（mock 时序 50 项 + 连通真实 gunicorn/SQLite 8 项，含 fetch 计数、
+  触发器失败与重试），但未在 Chromium 中核对滚动/粘性表头、斜纹/红标/
+  动画的实际像素渲染；待打格底色仍使用 `color-mix()`（现代浏览器支持，
+  并保留 `rgba` 降级底色）。
+- 合批队列是**单页面前端队列**：同一浏览器标签内的连点按要求合批；多标签页
+  同时操作同一库时，各页队列独立、服务端单事务与 SQLite 锁（WAL +
+  busy_timeout 15s）保证不损坏，但跨页的“求解快照漂移”对账只在各自收到
+  结果时触发提示，不做跨页实时协同。应用定位仍为**单工坊单磁带**：一个
+  SQLite 库、无多项目隔离、无登录鉴权；多场景测试用页面“清空全部实打孔”
+  或 `POST /api/reset` 隔离。
+- 自动重排勾选时，每批合批保存成功后会自动触发一轮排曲；若排曲进行中又有
+  批次提交，会在本轮结束后补一轮（`autoQueued`）。该路径有场景 E 的
+  jsdom 覆盖（单次点击→1 次 arrange、无风暴），但未做长时间高频自动模式
+  压测。
 - 求解器为精确搜索 + 安全节点上限：题目规定的输入规模（≤12 句、≤500 列、
-  ≤20 轨）与常规音乐孔位密度下性能充裕；若一次性填入上万旧孔且乐句也极密集，
-  可能触发 20 万节点上限并返回“请减少数据/拆分乐句”的提示（不会给出错误排法）。
-- 未附带 CI 工作流与前端自动化测试入库（jsdom 冒烟脚本位于临时目录）；
-  `tests/` 下的 Python 测试与端到端脚本可直接纳入 CI。
+  ≤20 轨）与常规音乐孔位密度下性能充裕（原验证中 104 个反推大实例最慢
+  529ms）；若一次性填入上万旧孔且乐句也极密集，可能触发 20 万节点上限并
+  返回“请减少数据/拆分乐句”的提示（不会给出错误排法）。
+- 未附带 CI 工作流文件；`tests/` 下 Python 测试、两套 HTTP 脚本与
+  `tests/js/batch_dom_test.js` 均可直接纳入 CI（jsdom 需 `npm i jsdom`）。

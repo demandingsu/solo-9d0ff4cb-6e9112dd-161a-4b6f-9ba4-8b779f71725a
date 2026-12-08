@@ -3,7 +3,15 @@
 表 ``punches`` 保存纸带上所有“真实已打”的孔（1 基列号/音轨号）：
 * ``source='form'``：排曲表单里填写的“已有孔坐标”，排曲时幂等写入；
 * ``source='click'``：在孔位图上点格补记的实打孔；
+* ``source='batch'``：关闭自动重排时，前端把连续补记/删孔合批后一次写入；
 * ``source='api'``：通过接口批量写入。
+
+合批语义（``apply_cell_batch``）：
+* 一个批次是若干 ``(col, track, action)`` 操作，``action`` 为 ``add``/``remove``；
+* 同一格在批次内只保留**最后一个动作**（前端已按停手窗口合批，服务端再兜底
+  去重，保证重复/乱序提交也不会产生中间状态）；
+* 整批在**一个 SQLite 事务**内提交：任一格写入失败，``with conn`` 上下文
+  回滚全部语句，本批一格都不落库，由前端保留为“待重试”，本轮不排曲。
 
 数据库路径由环境变量 ``TAPE_DB_PATH`` 控制，默认 ``<仓库>/data/tape.db``，
 Docker Compose 中挂载为命名卷 ``/app/data``。
@@ -102,6 +110,70 @@ def add_punches(cells: Iterable[tuple[int, int] | list[int]], source: str = "for
             )
             inserted += cur.rowcount
     return inserted
+
+
+def apply_cell_batch(
+    ops: Iterable[tuple[int, int, str] | list],
+    source: str = "batch",
+) -> dict:
+    """把一个合批的补记/删孔操作在**单个事务**内落库。
+
+    参数 ``ops`` 每项为 ``(col, track, action)``，``action`` 取
+    ``"add"``（补记/置为实打）或 ``"remove"``（删孔）。
+
+    同一 ``(col, track)`` 以批次内最后一个动作的最终状态为准；随后按
+    首次出现顺序在同一事务里执行：
+
+    * ``add``  → UPSERT，确保该格存在且 source 记为本批；
+    * ``remove`` → DELETE，不存在也视为成功（幂等）。
+
+    任一语句抛出 ``sqlite3.Error`` 时，连接上下文回滚整批，异常向上抛出
+    （调用方负责转成 500 并让前端保留批次重试）。
+
+    返回 ``{"cells": 去重后格数, "adds": 补记格数, "removes": 删格数}``。
+    """
+    coalesced: dict[tuple[int, int], str] = {}
+    order: list[tuple[int, int]] = []
+    for raw in ops:
+        col, track = int(raw[0]), int(raw[1])
+        action = str(raw[2]).strip().lower()
+        if action in ("add", "put", "upsert", "1"):
+            action = "add"
+        elif action in ("remove", "delete", "del", "0"):
+            action = "remove"
+        else:
+            raise ValueError(f"未知批次动作：{raw[2]!r}（应为 add/remove）")
+        key = (col, track)
+        if key not in coalesced:
+            order.append(key)
+        coalesced[key] = action  # 同格只留最后状态
+
+    if not order:
+        return {"cells": 0, "adds": 0, "removes": 0}
+
+    init_db()
+    adds = removes = 0
+    with connect() as conn:
+        for key in order:
+            col, track = key
+            action = coalesced[key]
+            if action == "add":
+                conn.execute(
+                    "INSERT INTO punches (col, track, source, note, created_at) "
+                    "VALUES (?, ?, ?, 'batch', ?) "
+                    "ON CONFLICT(col, track) DO UPDATE SET "
+                    "source = excluded.source, note = excluded.note, "
+                    "created_at = excluded.created_at",
+                    (col, track, source, _now()),
+                )
+                adds += 1
+            else:
+                conn.execute(
+                    "DELETE FROM punches WHERE col = ? AND track = ?",
+                    (col, track),
+                )
+                removes += 1
+    return {"cells": len(order), "adds": adds, "removes": removes}
 
 
 def remove_punch(col: int, track: int) -> bool:

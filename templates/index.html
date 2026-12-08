@@ -57,7 +57,9 @@
         <button type="button" id="rearrangeBtn" class="btn btn-secondary">② 用 SQLite 全部实打孔重排</button>
         <button type="button" id="deleteModeBtn" class="btn btn-ghost" aria-pressed="false">删除实打孔：关</button>
         <button type="button" id="resetBtn" class="btn btn-danger-ghost">清空全部实打孔</button>
-        <label class="auto-check"><input type="checkbox" id="autoRearrange"> 点格补记后自动重排</label>
+        <label class="auto-check" title="勾选后每批合批保存成功即自动重排；不勾选时只合批自动保存，由“② 重排”按钮手动触发">
+          <input type="checkbox" id="autoRearrange"> 补记后自动重排（默认关：合批保存 + 手动重排）
+        </label>
       </div>
       <div id="formError" class="form-error" hidden></div>
       <div id="toast" class="toast" role="status" aria-live="polite" hidden></div>
@@ -67,20 +69,35 @@
       <div class="section-head">
         <h2><span class="step-no">3</span>孔位图（列横向 1→N，音轨纵向 1→M）</h2>
         <div class="legend">
-          <span class="legend-item"><i class="sw sw-actual"></i>实打孔</span>
-          <span class="legend-item"><i class="sw sw-pending"></i>待打格（点我补记）</span>
+          <span class="legend-item"><i class="sw sw-actual"></i>实打孔（已入账）</span>
+          <span class="legend-item"><i class="sw sw-pending"></i>待打格（排曲计划）</span>
+          <span class="legend-item"><i class="sw sw-dirty-add"></i>待入账补记（合批）</span>
+          <span class="legend-item"><i class="sw sw-dirty-del"></i>待入账删孔（合批）</span>
+          <span class="legend-item"><i class="sw sw-dirty-fail"></i>整批保存失败·待重试</span>
           <span class="legend-item"><i class="sw sw-planned-actual"></i>计划孔·已实打</span>
-          <span class="legend-item"><i class="sw sw-empty"></i>空格</span>
         </div>
       </div>
       <div class="map-toolbar">
         <span id="mapStats" class="map-stats">尚未排曲：SQLite 中的实打孔会直接显示在图上。</span>
         <span id="hoverCoord" class="hover-coord"></span>
       </div>
+      <div id="saveBar" class="save-bar" data-state="idle" aria-live="polite">
+        <span id="saveDot" class="save-dot" aria-hidden="true"></span>
+        <span id="saveStatusText" class="save-status-text">关闭“点格补记后自动重排”时，连续点格的补记/删孔会在本地按格合并：同一格只保留最后状态，停手约 0.6 秒后整批写入 SQLite；尚未入账的格子用斜纹/红标单独标明。</span>
+        <button type="button" id="retrySaveBtn" class="btn btn-mini btn-danger-ghost" hidden>重试整批保存</button>
+      </div>
+      <div id="driftBanner" class="drift-banner" hidden role="alert">
+        <div class="drift-text">
+          <strong>⚠ 收到排曲结果时，孔位图上的实打孔与本次求解时不一致。</strong>
+          <span id="driftDetail"></span>
+          已保留最新孔位、收起旧排法的待打标记，请用保存后的最新整带实打孔重新排曲（求解期间后点的改动已入账，留到下一轮使用）。
+        </div>
+        <button type="button" id="driftRearrangeBtn" class="btn btn-secondary btn-mini">按最新孔位重新排曲</button>
+      </div>
       <div id="mapScroll" class="map-scroll" tabindex="0" aria-label="纸带孔位图，可滚动">
         <div id="mapInner" class="map-inner"></div>
       </div>
-      <p class="hint map-hint">操作：左键点击任意格＝把该坐标补记为实打孔（写入 SQLite）；开启“删除实打孔”模式或在实打孔上点右键可删除。不同乐句的待打格用不同颜色虚线标出。</p>
+      <p class="hint map-hint">操作：左键点击任意格＝把该坐标补记为实打孔；开启“删除实打孔”模式或在实打孔上点右键可删孔。手动模式下连续改动自动合批（同一格只存最后状态、停手自动保存），点“② 重排”会先把点击前的改动整批落盘再求解；保存/求解期间仍可继续改孔。若某批写入失败会整批回滚并红标保留，点“重试整批保存”后再排曲。</p>
     </section>
 
     <section class="card result-card">
